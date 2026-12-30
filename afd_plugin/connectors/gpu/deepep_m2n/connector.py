@@ -1973,6 +1973,7 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
             dst=list(range(connector.ffn_size)),
             group=connector.group,
             device=torch.device("cpu"),
+            binary=True,
         )
 
     def recv_dp_metadata_list(self) -> AFDControlPayload:
@@ -1987,6 +1988,7 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
                 group=group,
                 device=torch.device("cpu"),
                 check_closed=self._check_closed,
+                binary=True,
             )
         except AFDControlPlaneClosedError:
             raise

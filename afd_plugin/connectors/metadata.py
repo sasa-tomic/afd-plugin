@@ -596,19 +596,128 @@ def decode_control_payload(payload_bytes: bytes) -> AFDControlPayload:
     )
 
 
+_CONTROL_FRAME_INT32_LEN = 128
+_CONTROL_FRAME_MAGIC_INLINE = 0x41464431  # "AFD1"
+_CONTROL_FLAG_CAPTURING = 1 << 0
+_CONTROL_FLAG_WARMUP = 1 << 1
+_CONTROL_FLAG_REPLAYING = 1 << 2
+_CONTROL_FLAG_PROFILE = 1 << 3
+
+
+def pack_control_payload_int32(payload: AFDControlPayload) -> torch.Tensor | None:
+    """Pack an ``AFDControlPayload`` into a fixed-size int32 tensor for 1-message send.
+
+    Returns ``None`` if the payload exceeds ``_CONTROL_FRAME_INT32_LEN`` ints so the
+    caller can fall back to the variable-length JSON framing.
+    """
+    needed = 4 + sum(
+        3 + int(dp_meta.num_tokens_across_dp_cpu.numel())
+        for dp_meta in payload.dp_metadata_list.values()
+    )
+    if needed > _CONTROL_FRAME_INT32_LEN:
+        return None
+    flags = (
+        (_CONTROL_FLAG_CAPTURING if payload.is_graph_capturing else 0)
+        | (_CONTROL_FLAG_WARMUP if payload.is_warmup else 0)
+        | (_CONTROL_FLAG_REPLAYING if payload.is_graph_replaying else 0)
+        | (_CONTROL_FLAG_PROFILE if payload.is_profile else 0)
+    )
+    frame = torch.zeros(_CONTROL_FRAME_INT32_LEN, dtype=torch.int32)
+    frame[0] = _CONTROL_FRAME_MAGIC_INLINE
+    frame[1] = flags
+    frame[2] = int(payload.quant_mode)
+    frame[3] = len(payload.dp_metadata_list)
+    pos = 4
+    for stage_idx, dp_meta in payload.dp_metadata_list.items():
+        tokens = dp_meta.num_tokens_across_dp_cpu
+        n = int(tokens.numel())
+        frame[pos] = int(stage_idx)
+        frame[pos + 1] = _to_int(dp_meta.max_tokens_across_dp_cpu)
+        frame[pos + 2] = n
+        if n > 0:
+            frame[pos + 3 : pos + 3 + n] = tokens.to(dtype=torch.int32, device="cpu")
+        pos += 3 + n
+    return frame
+
+
+def unpack_control_payload_int32(frame: torch.Tensor) -> AFDControlPayload:
+    """Unpack an ``AFDControlPayload`` produced by ``pack_control_payload_int32``."""
+    vals = frame.tolist()
+    if vals[0] != _CONTROL_FRAME_MAGIC_INLINE:
+        raise RuntimeError(f"unexpected AFD binary control frame magic: {vals[0]}")
+    flags = int(vals[1])
+    quant_mode = int(vals[2])
+    num_stages = int(vals[3])
+    pos = 4
+    dp_metadata_list: dict[int, AFDDPMetadata] = {}
+    for _ in range(num_stages):
+        stage_idx = int(vals[pos])
+        max_tokens = int(vals[pos + 1])
+        n = int(vals[pos + 2])
+        tokens = frame[pos + 3 : pos + 3 + n].clone()
+        dp_metadata_list[stage_idx] = AFDDPMetadata(
+            num_tokens_across_dp_cpu=tokens,
+            max_tokens_across_dp_cpu=torch.tensor(
+                max_tokens, dtype=torch.int32, device="cpu"
+            ),
+        )
+        pos += 3 + n
+    return AFDControlPayload(
+        dp_metadata_list=dp_metadata_list,
+        is_graph_capturing=bool(flags & _CONTROL_FLAG_CAPTURING),
+        is_warmup=bool(flags & _CONTROL_FLAG_WARMUP),
+        is_graph_replaying=bool(flags & _CONTROL_FLAG_REPLAYING),
+        is_profile=bool(flags & _CONTROL_FLAG_PROFILE),
+        quant_mode=quant_mode,
+    )
+
+
+def _fanout_send(
+    tensor: torch.Tensor,
+    dsts: list[int] | tuple[int, ...],
+    group: ProcessGroup,
+) -> None:
+    if len(dsts) <= 1:
+        for d in dsts:
+            torch.distributed.send(tensor, dst=d, group=group)
+        return
+    works = [torch.distributed.isend(tensor, dst=d, group=group) for d in dsts]
+    for w in works:
+        w.wait()
+
+
 def send_control_payload(
     payload: AFDControlPayload,
     *,
     dst: int | list[int] | tuple[int, ...],
     group: ProcessGroup,
     device: torch.device,
+    binary: bool = False,
 ) -> None:
     """Encode and send a DP-metadata payload to ``dst`` over ``group``.
 
-    The payload is sent as two messages: a ``long`` size tensor followed by the
-    ``uint8`` object tensor, both staged on ``device`` so the caller controls
-    whether the backend transport sees CUDA/NPU or CPU tensors.
+    When ``binary=True``, packs normal payloads into a single fixed-size ``int32``
+    tensor (1 message/step, zero JSON) and falls back to a negative-length JSON
+    overflow frame only if the payload exceeds ``_CONTROL_FRAME_INT32_LEN`` ints.
     """
+    dsts = [dst] if isinstance(dst, int) else dst
+    if binary:
+        frame = pack_control_payload_int32(payload)
+        if frame is not None:
+            frame_dev = frame if device.type == "cpu" else frame.to(device)
+            _fanout_send(frame_dev, dsts, group)
+            return
+        object_bytes = encode_control_payload(payload)
+        overflow = torch.zeros(_CONTROL_FRAME_INT32_LEN, dtype=torch.int32)
+        overflow[0] = -len(object_bytes)
+        overflow_dev = overflow if device.type == "cpu" else overflow.to(device)
+        object_tensor = torch.frombuffer(
+            bytearray(object_bytes), dtype=torch.uint8
+        ).to(device)
+        _fanout_send(overflow_dev, dsts, group)
+        _fanout_send(object_tensor, dsts, group)
+        return
+
     object_bytes = encode_control_payload(payload)
     object_tensor_cpu = torch.frombuffer(bytearray(object_bytes), dtype=torch.uint8)
     object_tensor = object_tensor_cpu.to(device)
@@ -617,18 +726,8 @@ def send_control_payload(
         dtype=torch.long,
         device=device,
     )
-    dsts = [dst] if isinstance(dst, int) else dst
-    if len(dsts) <= 1:
-        for d in dsts:
-            torch.distributed.send(size_tensor, dst=d, group=group)
-            torch.distributed.send(object_tensor, dst=d, group=group)
-        return
-    size_works = [torch.distributed.isend(size_tensor, dst=d, group=group) for d in dsts]
-    for w in size_works:
-        w.wait()
-    obj_works = [torch.distributed.isend(object_tensor, dst=d, group=group) for d in dsts]
-    for w in obj_works:
-        w.wait()
+    _fanout_send(size_tensor, dsts, group)
+    _fanout_send(object_tensor, dsts, group)
 
 
 def recv_control_payload(
@@ -637,6 +736,7 @@ def recv_control_payload(
     group: ProcessGroup,
     device: torch.device,
     check_closed: Callable[[], None] | None = None,
+    binary: bool = False,
 ) -> AFDControlPayload:
     """Receive a payload, checking local cancellation after device waits."""
 
@@ -661,6 +761,27 @@ def recv_control_payload(
                 except AFDControlPlaneClosedError as closed_error:
                     raise closed_error from error
             raise
+
+    if binary:
+        frame = torch.empty(_CONTROL_FRAME_INT32_LEN, dtype=torch.int32, device=device)
+        rank_frame = recv_tensor(frame)
+        if check_closed is not None:
+            check_closed()
+        frame_cpu = frame if device.type == "cpu" else frame.cpu()
+        magic = int(frame_cpu[0].item())
+        if magic == _CONTROL_FRAME_MAGIC_INLINE:
+            return unpack_control_payload_int32(frame_cpu)
+        if magic < 0:
+            object_tensor = torch.empty(-magic, dtype=torch.uint8, device=device)
+            rank_object = recv_tensor(object_tensor)
+            if rank_object != rank_frame:
+                raise RuntimeError(
+                    "received AFD DP metadata fragments from different ranks"
+                )
+            if check_closed is not None:
+                check_closed()
+            return decode_control_payload(object_tensor.cpu().numpy().tobytes())
+        raise RuntimeError(f"unexpected AFD binary control frame magic: {magic}")
 
     size_tensor = torch.empty(1, dtype=torch.long, device=device)
     rank_size = recv_tensor(size_tensor)
