@@ -618,9 +618,17 @@ def send_control_payload(
         device=device,
     )
     dsts = [dst] if isinstance(dst, int) else dst
-    for d in dsts:
-        torch.distributed.send(size_tensor, dst=d, group=group)
-        torch.distributed.send(object_tensor, dst=d, group=group)
+    if len(dsts) <= 1:
+        for d in dsts:
+            torch.distributed.send(size_tensor, dst=d, group=group)
+            torch.distributed.send(object_tensor, dst=d, group=group)
+        return
+    size_works = [torch.distributed.isend(size_tensor, dst=d, group=group) for d in dsts]
+    for w in size_works:
+        w.wait()
+    obj_works = [torch.distributed.isend(object_tensor, dst=d, group=group) for d in dsts]
+    for w in obj_works:
+        w.wait()
 
 
 def recv_control_payload(

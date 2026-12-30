@@ -201,6 +201,7 @@ class GPUFFNModelRunner:
         is_warmup = payload.is_warmup
         is_graph_replaying = payload.is_graph_replaying
 
+        replayed_graph = False
         if self.use_cuda_graph and (is_warmup or is_attn_graph_capturing):
             self.capture_model(
                 dp_metadata_list=dp_metadata_list,
@@ -208,14 +209,16 @@ class GPUFFNModelRunner:
                 is_attn_graph_capturing=is_attn_graph_capturing,
             )
         else:
-            self.execute_model(
-                dp_metadata_list=dp_metadata_list,
-                is_graph_capturing=is_attn_graph_capturing,
-                is_warmup=is_warmup,
-                is_graph_replaying=is_graph_replaying,
+            replayed_graph = bool(
+                self.execute_model(
+                    dp_metadata_list=dp_metadata_list,
+                    is_graph_capturing=is_attn_graph_capturing,
+                    is_warmup=is_warmup,
+                    is_graph_replaying=is_graph_replaying,
+                )
             )
 
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and (not replayed_graph or payload.is_profile):
             torch.cuda.synchronize()
         return True
 
@@ -228,7 +231,7 @@ class GPUFFNModelRunner:
         is_graph_capturing: bool = False,
         is_warmup: bool = False,
         is_graph_replaying: bool = False,
-    ) -> None:
+    ) -> bool | None:
         step_afd_gpu_profiler(self.prof)
         if dp_metadata_list is None:
             raise RuntimeError("GPUFFNModelRunner requires dp_metadata_list")
@@ -243,7 +246,7 @@ class GPUFFNModelRunner:
         )
         if run_mode is AFDGraphRunMode.REPLAY:
             self._cuda_graphs[graph_key]["graph"].replay()
-            return None
+            return True
 
         # An eager fallback for a step Attention replays keeps the replay flag,
         # so the connector plans the step the way Attention does (graph mode,
