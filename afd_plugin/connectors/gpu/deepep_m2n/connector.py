@@ -1260,7 +1260,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Never the lanes' bootstrap group: the control plane's close() aborts
         # this group to cancel a pending receive.
         self.group = init_afd_process_group(
-            backend="nccl",
+            backend="gloo",
             init_method=self._rendezvous,
             world_size=self.layout.union_size,
             rank=self.world_rank,
@@ -1972,7 +1972,7 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
             payload,
             dst=list(range(connector.ffn_size)),
             group=connector.group,
-            device=connector.device,
+            device=torch.device("cpu"),
         )
 
     def recv_dp_metadata_list(self) -> AFDControlPayload:
@@ -1985,7 +1985,7 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
             return recv_control_payload(
                 src=connector.layout.world_rank("attention", CONTROL_SENDER_ATTN_RANK),
                 group=group,
-                device=connector.device,
+                device=torch.device("cpu"),
                 check_closed=self._check_closed,
             )
         except AFDControlPlaneClosedError:
